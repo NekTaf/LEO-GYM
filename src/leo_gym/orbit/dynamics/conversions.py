@@ -12,6 +12,12 @@ from zendir.maths.astro import (
     classical_to_vector_elements,
     classical_to_relative_elements_mean
 )
+import zendir.maths.utils as zendir_utils
+
+_acos_quadrant_check = zendir_utils.acos_quadrant_check
+zendir_utils.acos_quadrant_check = lambda adjacent, hypotenuse, test: _acos_quadrant_check(
+    max(adjacent, -hypotenuse), hypotenuse, test
+)
 
 
 def minpipi(x):
