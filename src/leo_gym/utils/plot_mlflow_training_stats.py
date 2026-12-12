@@ -48,7 +48,8 @@ def plot_rewards(file_path:str,
 
     return 
 
-os.makedirs("temp", exist_ok=True)
-os.chdir("temp")
+if __name__ == "__main__":
+    os.makedirs("temp", exist_ok=True)
+    os.chdir("temp")
 
-plot_rewards("./temp/sum_rewards")
+    plot_rewards("./temp/sum_rewards")
