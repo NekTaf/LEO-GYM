@@ -212,6 +212,15 @@ class RoeGym(gym.Env):
         
     def step(self, action
              )->Tuple[NDArray,float,bool,bool,Any]:
+        """
+        Apply a maneuver plan and propagate the satellite until it is completed.
+
+        :param action: Network output scaled to [-1,+1]
+        :type action: NDArray
+
+        :return: observation, reward, terminated, truncated, info
+        :rtype: Tuple[NDArray, float, bool, bool, Any]
+        """
         
         terminated = False
         truncated = False
