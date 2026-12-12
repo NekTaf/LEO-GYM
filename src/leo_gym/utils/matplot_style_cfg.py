@@ -7,6 +7,7 @@ Import this file for defining common matplot plotting style
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import scienceplots
+from cycler import cycler
 from IPython.display import display, HTML
 
 
@@ -17,7 +18,13 @@ from IPython.display import display, HTML
 # ))
 
 # plt.style.use(['science','ieee','high-vis'])
-plt.style.use(['science','default'])
+plt.style.use(['science', 'ieee', 'retro'])
+# keep retro colors, add ieee line styles (stays readable in grayscale)
+retro_colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+ieee_ls = ['-', '--', ':', '-.', (0, (3, 1, 1, 1, 1, 1)), (0, (5, 1))]
+plt.rcParams['axes.prop_cycle'] = (
+    cycler('color', retro_colors) + cycler('ls', ieee_ls[:len(retro_colors)])
+)
 
 plt.rcParams['figure.dpi'] = 300
 plt.rcParams['axes.xmargin'] = 0
@@ -27,6 +34,7 @@ fontsize = 10
 mpl.rcParams.update({
     "text.usetex": False,         
     "font.family": "serif",
+    "font.serif": mpl.rcParamsDefault["font.serif"],
 
     "font.size": 10 ,
     "axes.labelsize": 10 ,
