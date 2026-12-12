@@ -26,6 +26,10 @@ class SatelliteConfig(BaseModel):
     params_dyn: DynamicsConfig = Field(..., description="Dynamics parameters config")
     dt: float = Field(60, description="Time step in seconds")
     days: float = Field(365, gt=0, description="Propagation duration in days")
+    record_extra_states: bool = Field(
+        default=True,
+        description="Record Keplerian elements and lat/lon every step (slow); rvm states are always recorded"
+    )
 
     model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
 
@@ -44,6 +48,7 @@ class Satellite():
         self.dt = cfg.dt
         self.params_dyn = cfg.params_dyn
         self.days = cfg.days
+        self.record_extra_states = cfg.record_extra_states
 
         self.reset_sat_states()
         self._set_initial_pvm(sma=self.sma,
@@ -58,12 +63,20 @@ class Satellite():
                             u:NDArray
                             )->None:
         
-        self.rvm_eci_states.append(self.dynamics1.propagate(x=x,u=u,t=self.t[self.i],dt=self.dt))   
-        self.kep_states.append(rv_2_kepler_oe_pyorb(x[:6]))
-        lat,lon = self.dynamics1.get_lat_lon(r=x[:3])
-        
-        self.lat.append(lat)
-        self.lon.append(lon)
+        self.rvm_eci_states.append(self.dynamics1.propagate(x=x,u=u,t=self.t[self.i],dt=self.dt))
+        if self.record_extra_states:
+            self.kep_states.append(rv_2_kepler_oe_pyorb(x[:6]))
+            lat,lon = self.dynamics1.get_lat_lon(r=x[:3])
+
+            self.lat.append(lat)
+            self.lon.append(lon)
+
+        self.delta_v += self.step_delta_v(
+            u_thruster_rtn=self.dynamics1.u_thruster_rtn,
+            m_prev=self.rvm_eci_states[-2][6],
+            m_next=self.rvm_eci_states[-1][6],
+            dt=self.dt
+        )
 
         self.i += int(np.sign(self.dt)*1)
         self.f_rtn.append(u)
@@ -114,11 +127,25 @@ class Satellite():
         self.lon = []
         self.f_rtn.append(np.zeros(3))
 
+        # Cumulative delta-v [m/s] applied since reset
+        self.delta_v = 0.0
+
         self.i=0
         self.traj_len=int(self.days*24*60*60/(np.sign(self.dt)*self.dt))
         self.t = np.linspace(0, self.traj_len * np.sign(self.dt)*self.dt, self.traj_len + 1)
         
         return
+
+    @staticmethod
+    def step_delta_v(u_thruster_rtn:NDArray,
+                     m_prev:float,
+                     m_next:float,
+                     dt:float
+                     )->float:
+        """
+        Delta-v [m/s] of one step using the mean mass over the step to account for mass loss
+        """
+        return np.linalg.norm(u_thruster_rtn) * abs(dt) / (0.5 * (m_prev + m_next))
 
     def sat_propagate(self,
                       u:NDArray[np.float64]
