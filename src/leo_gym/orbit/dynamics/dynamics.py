@@ -1,12 +1,15 @@
 # Standard library
+import math
 import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Optional, Tuple
 import re 
 
 # Third-party
 import numpy as np
 import spiceypy as spice
+from numba import njit
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import BaseModel, Field, field_validator
@@ -15,6 +18,274 @@ from pydantic import BaseModel, Field, field_validator
 from leo_gym.orbit.dynamics.propagators import PropagatorModels
 
 np.seterr(invalid='ignore')
+
+@lru_cache(maxsize=200_000)
+def _spkpos_cached(body: str, et: float) -> NDArray:
+    pos, _ = spice.spkpos(body, et, 'J2000', 'NONE', 'Earth')
+    pos = pos*10**3
+    pos.flags.writeable = False
+    return pos
+
+@lru_cache(maxsize=200_000)
+def _DCM_eci2ecef_cached(et: float) -> NDArray:
+    DCM = spice.sxform('J2000', 'ITRF93', et)[:3, :3]
+    DCM.flags.writeable = False
+    return DCM
+
+def _norm(x: NDArray) -> float:
+    x = x.ravel()
+    return math.sqrt(x.dot(x))
+
+# ===== Numba compiled force model =====
+# p = [flag_rtn_thrust, flag_mass_loss, flag_pert_moon, flag_pert_sun, flag_pert_srp,
+#      flag_pert_drag, flag_pert_irr_grav, m, f_max, g0, Isp, Ad, Cd, Cr, As,
+#      GM_Earth, GM_Moon, GM_Sun, R_Earth, R_Sun, omega_Earth, P, AU]
+
+_PEDM_H0 = np.array([0, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 180, 200,
+                     250, 300, 350, 400, 450, 500, 600, 700, 800, 900, 1000], dtype=np.float64)
+_PEDM_RHO0 = np.array([1.225, 3.899e-2, 1.774e-2, 3.972e-3, 1.057e-3, 3.206e-4, 8.770e-5, 1.905e-5,
+                       3.396e-6, 5.297e-7, 9.661e-8, 2.438e-8, 8.484e-9, 3.845e-9, 2.070e-9, 5.464e-10,
+                       2.789e-10, 7.248e-11, 2.418e-11, 9.518e-12, 3.725e-12, 1.585e-12, 6.967e-13,
+                       1.454e-13, 3.614e-14, 1.170e-14, 5.245e-15, 3.019e-15])
+_PEDM_H = np.array([7.249, 6.349, 6.682, 7.554, 8.382, 7.714, 6.549, 5.799, 5.382, 5.877, 7.263, 9.473,
+                    12.636, 16.149, 22.523, 29.740, 37.105, 45.546, 53.628, 53.298, 58.515, 60.828,
+                    63.822, 71.835, 88.667, 124.64, 181.05, 268.00])
+
+@njit(cache=True)
+def _norm3(x):
+    return math.sqrt(x[0]*x[0] + x[1]*x[1] + x[2]*x[2])
+
+@njit(cache=True)
+def _legendre_jit(n_max, m_max, latgc):
+    pnm = np.zeros((n_max + 1, m_max + 1))
+    dpnm = np.zeros((n_max + 1, m_max + 1))
+
+    pnm[0, 0] = 1.0
+    cos_fi = math.cos(latgc)
+    sin_fi = math.sin(latgc)
+
+    pnm[1, 1] = math.sqrt(3) * cos_fi
+    dpnm[1, 1] = -math.sqrt(3) * sin_fi
+
+    for i in range(2, n_max + 1):
+        pnm[i, i] = math.sqrt((2 * i + 1) / (2 * i)) * cos_fi * pnm[i - 1, i - 1]
+        dpnm[i, i] = math.sqrt((2 * i + 1) / (2 * i)) * (
+                    (cos_fi * dpnm[i - 1, i - 1]) - (sin_fi * pnm[i - 1, i - 1]))
+
+    for i in range(1, n_max + 1):
+        pnm[i, i - 1] = math.sqrt(2 * i + 1) * sin_fi * pnm[i - 1, i - 1]
+        dpnm[i, i - 1] = (math.sqrt(2 * i + 1) *
+                          ((cos_fi * pnm[i - 1, i - 1]) + (sin_fi * dpnm[i - 1, i - 1])))
+
+    for j in range(m_max + 1):
+        for i in range(j + 2, n_max + 1):
+            pnm[i, j] = math.sqrt((2 * i + 1) / ((i - j) * (i + j))) * (
+                        (math.sqrt(2 * i - 1) * sin_fi * pnm[i - 1, j]) - (
+                            math.sqrt(((i + j - 1) * (i - j - 1)) / (2 * i - 3)) * pnm[i - 2, j]))
+            dpnm[i, j] = math.sqrt((2 * i + 1) / ((i - j) * (i + j))) * (
+                        (math.sqrt(2 * i - 1) * sin_fi * dpnm[i - 1, j]) + (
+                            math.sqrt(2 * i - 1) * cos_fi * pnm[i - 1, j]) - (
+                                    math.sqrt(((i + j - 1) * (i - j - 1)) / (2 * i - 3)) * dpnm[i - 2, j]))
+    return pnm, dpnm
+
+@njit(cache=True)
+def _irregular_grav_jit(r, E, Cnm, Snm, n_max, m_max, GM, R):
+    r_bf = np.zeros(3)
+    for i in range(3):
+        r_bf[i] = E[i, 0]*r[0] + E[i, 1]*r[1] + E[i, 2]*r[2]
+
+    d = _norm3(r_bf)
+    latgc = math.asin(r_bf[2] / d)
+    lon = math.atan2(r_bf[1], r_bf[0])
+
+    pnm, dpnm = _legendre_jit(n_max, m_max, latgc)
+
+    dUdr = 0.0
+    dUdlatgc = 0.0
+    dUdlon = 0.0
+    for n in range(n_max + 1):
+        b1 = (-GM / d ** 2) * (R / d) ** n * (n + 1)
+        b2 = (GM / d) * (R / d) ** n
+        q1 = q2 = q3 = 0.0
+        for m in range(m_max + 1):
+            cos_ml = math.cos(m * lon)
+            sin_ml = math.sin(m * lon)
+            cs = Cnm[n, m] * cos_ml + Snm[n, m] * sin_ml
+            q1 += pnm[n, m] * cs
+            q2 += dpnm[n, m] * cs
+            q3 += m * pnm[n, m] * (Snm[n, m] * cos_ml - Cnm[n, m] * sin_ml)
+        dUdr += q1 * b1
+        dUdlatgc += q2 * b2
+        dUdlon += q3 * b2
+
+    x, y, z = r_bf[0], r_bf[1], r_bf[2]
+    r2xy = x ** 2 + y ** 2
+    sqrt_r2xy = math.sqrt(r2xy)
+
+    ax = (1 / d * dUdr - z / (d ** 2 * sqrt_r2xy) * dUdlatgc) * x - (1 / r2xy * dUdlon) * y
+    ay = (1 / d * dUdr - z / (d ** 2 * sqrt_r2xy) * dUdlatgc) * y + (1 / r2xy * dUdlon) * x
+    az = 1 / d * dUdr * z + sqrt_r2xy / (d ** 2) * dUdlatgc
+
+    a = np.zeros(3)
+    for i in range(3):
+        a[i] = E[0, i]*ax + E[1, i]*ay + E[2, i]*az
+    return a
+
+@njit(cache=True)
+def _dcm_eci2rtn_jit(r, v):
+    r_n = r / _norm3(r)
+    v_n = v / _norm3(v)
+    h = np.array([
+        r_n[1]*v_n[2] - r_n[2]*v_n[1],
+        r_n[2]*v_n[0] - r_n[0]*v_n[2],
+        r_n[0]*v_n[1] - r_n[1]*v_n[0],
+    ])
+    h_n = h / _norm3(h)
+    t_n = np.array([
+        h_n[1]*r_n[2] - h_n[2]*r_n[1],
+        h_n[2]*r_n[0] - h_n[0]*r_n[2],
+        h_n[0]*r_n[1] - h_n[1]*r_n[0],
+    ])
+    DCM = np.empty((3, 3))
+    DCM[0, :] = r_n
+    DCM[1, :] = t_n
+    DCM[2, :] = h_n
+    return DCM
+
+@njit(cache=True)
+def _a_thruster_jit(r, v, u, p):
+    m = p[7]
+    a_eci = np.zeros(3)
+    if m <= 0:
+        return a_eci
+    if p[0]:
+        if not (u[0] != 0 or u[1] != 0 or u[2] != 0):
+            return a_eci
+        DCM = _dcm_eci2rtn_jit(r, v)
+        a_rtn = u / m
+    else:
+        DCM = _dcm_eci2rtn_jit(r, v)
+        a_in = u / m
+        a_rtn = DCM @ a_in
+        for i in range(3):
+            a_rtn[i] = min(max(a_rtn[i], -p[8] / m), p[8] / m)
+    for i in range(3):
+        a_eci[i] = DCM[0, i]*a_rtn[0] + DCM[1, i]*a_rtn[1] + DCM[2, i]*a_rtn[2]
+    return a_eci
+
+@njit(cache=True)
+def _third_body_jit(r, r_b, GM):
+    d = r_b - r
+    return GM * (d / _norm3(d) ** 3 - r_b / _norm3(r_b) ** 3)
+
+@njit(cache=True)
+def _a_srp_jit(r, r_sun, p):
+    s = r
+    d = r_sun - s
+    d_norm = _norm3(d)
+    s_norm = _norm3(s)
+
+    a = np.arcsin(p[19] / d_norm)
+    b = np.arcsin(p[18] / s_norm)
+    c = np.arccos((-s[0]*d[0] - s[1]*d[1] - s[2]*d[2]) / (s_norm * d_norm))
+
+    if c >= a + b:
+        nu = 1.0
+    elif abs(a - b) < c < a + b:
+        X = (c**2 + a**2 - b**2) / (2 * c)
+        Y = np.sqrt(a**2 - X**2)
+        A = (
+            a**2 * np.arccos(X / a)
+            + b**2 * np.arccos((c - X) / b)
+            - c * Y
+        )
+        nu = 1 - A / (np.pi * a**2)
+    elif c < b - a and b > a:
+        nu = 0.0
+    elif c < a - b and a > b:
+        nu = 1 - (b**2 / a**2)
+    else:
+        nu = 0.0
+
+    sr = s - r_sun
+    return nu * p[21] * p[22]**2 * p[13] * p[14] / p[7] * sr / _norm3(sr)**3
+
+@njit(cache=True)
+def _a_drag_jit(r, v, p):
+    h = (_norm3(r) - p[18]) / 1000
+    k = _PEDM_H0.shape[0] - 1
+    if h >= 0:
+        for i in range(_PEDM_H0.shape[0]):
+            if h >= _PEDM_H0[i]:
+                k = i
+    rho = _PEDM_RHO0[k] * np.exp(-(h - _PEDM_H0[k]) / _PEDM_H[k])
+
+    w = p[20]
+    v_rel = v - np.array([-w * r[1], w * r[0], 0.0])
+    v_rel_norm = _norm3(v_rel)
+    return - 1 / 2 * ((p[11] * p[12]) / p[7]) * rho * v_rel_norm**2 * (v_rel / v_rel_norm)
+
+@njit(cache=True)
+def _dxdt_jit(x, u, p, r_moon, r_sun, E, Cnm, Snm):
+    r = x[:3]
+    v = x[3:6]
+
+    if p[6]:
+        gravity = _irregular_grav_jit(r, E, Cnm, Snm, 2, 2, p[15], p[18])
+    else:
+        gravity = (-p[15] / (_norm3(r) ** 3)) * r
+
+    thrust = _a_thruster_jit(r, v, u, p)
+
+    acc = gravity + thrust
+    if p[2]:
+        acc = acc + _third_body_jit(r, r_moon, p[16])
+    if p[3]:
+        acc = acc + _third_body_jit(r, r_sun, p[17])
+    if p[4]:
+        acc = acc + _a_srp_jit(r, r_sun, p)
+    if p[5]:
+        acc = acc + _a_drag_jit(r, v, p)
+
+    out = np.empty(7)
+    out[:3] = v
+    out[3:6] = acc
+    out[6] = -_norm3(thrust * p[7]) / (p[9] * p[10]) if p[1] else 0.0
+    return out
+
+@njit(cache=True)
+def _rk4_jit(x, u, dt, p, r_moon, r_sun, E, Cnm, Snm):
+    k1 = dt * _dxdt_jit(x, u, p, r_moon, r_sun, E, Cnm, Snm)
+    k2 = dt * _dxdt_jit(x + 0.5 * k1, u, p, r_moon, r_sun, E, Cnm, Snm)
+    k3 = dt * _dxdt_jit(x + 0.5 * k2, u, p, r_moon, r_sun, E, Cnm, Snm)
+    k4 = dt * _dxdt_jit(x + k3, u, p, r_moon, r_sun, E, Cnm, Snm)
+
+    return x + (k1 + 2 * k2 + 2 * k3 + k4) / 6, x + k3
+
+@njit(cache=True)
+def _rk4_n_jit(x, u, dt, p, r_moon, r_sun, E, Cnm, Snm):
+    # One RK4 step per row of the ephemeris inputs, returns all states starting with x
+    out = np.empty((r_moon.shape[0] + 1, x.shape[0]))
+    out[0] = x
+    for k in range(r_moon.shape[0]):
+        out[k + 1], _ = _rk4_jit(out[k], u, dt, p, r_moon[k], r_sun[k], E[k], Cnm, Snm)
+    return out
+
+@lru_cache(maxsize=None)
+def _read_gravity_coeffs(path: str) -> Tuple[NDArray, NDArray]:
+    Cnm = np.zeros((361, 361), dtype=np.float64)
+    Snm = np.zeros((361, 361), dtype=np.float64)
+
+    with open(path, "r") as fid:
+        for n in range(361):
+            for m in range(n + 1):
+                temp = np.fromstring(fid.readline(), sep=" ")
+                Cnm[n, m] = temp[2]
+                Snm[n, m] = temp[3]
+
+    Cnm.flags.writeable = False
+    Snm.flags.writeable = False
+    return Cnm, Snm
 
 def parse_np_array(s: str):
     s = s.replace("[", " ").replace("]", " ")
@@ -142,22 +413,23 @@ class Dynamics():
             self.read_space_weather(file="spice_kernels/GGM03C.txt")
             os.chdir(original_cwd)
         else:
-            pass        
+            pass
+
+        c = self.cfg
+        self._jit_p = np.array([
+            c.flag_rtn_thrust, c.flag_mass_loss, c.flag_pert_moon, c.flag_pert_sun, c.flag_pert_srp,
+            c.flag_pert_drag, c.flag_pert_irr_grav, self.m, c.f_max, c.g0, c.Isp, c.Ad, c.Cd, c.Cr, c.As,
+            c.GM_Earth, c.GM_Moon, c.GM_Sun, c.R_Earth, c.R_Sun, c.omega_Earth, c.P, c.AU
+        ], dtype=np.float64)
 
     # Initalise ephemeris time and weather data 
 
     # Weather data_SPICE
     def read_space_weather(self, file: str) -> None:
         # Allocate fresh arrays
-        self.cfg.Cnm = np.zeros((361, 361), dtype=np.float64)
-        self.cfg.Snm = np.zeros((361, 361), dtype=np.float64)
-
-        with open(file, "r") as fid:
-            for n in range(361):
-                for m in range(n + 1):
-                    temp = np.fromstring(fid.readline(), sep=" ")
-                    self.cfg.Cnm[n, m] = temp[2]
-                    self.cfg.Snm[n, m] = temp[3]
+        Cnm, Snm = _read_gravity_coeffs(os.path.abspath(file))
+        self.cfg.Cnm = Cnm.copy()
+        self.cfg.Snm = Snm.copy()
                                                 
     # Reference Frame TF
     def _DCM_eci2rtn(
@@ -177,20 +449,27 @@ class Dynamics():
         :rtype: NDArray
         """
         #Hill frame Transformation DCM from ECI to RTN
-        r_norm = r / np.linalg.norm(r)
-        v_norm = v / np.linalg.norm(v)
+        r_norm = r / _norm(r)
+        v_norm = v / _norm(v)
         # Orbit normal
-        h_norm = (np.cross(r_norm, v_norm)/np.linalg.norm(np.cross(r_norm, v_norm)))
+        h = np.array([
+            r_norm[1]*v_norm[2] - r_norm[2]*v_norm[1],
+            r_norm[2]*v_norm[0] - r_norm[0]*v_norm[2],
+            r_norm[0]*v_norm[1] - r_norm[1]*v_norm[0],
+        ])
+        h_norm = h / _norm(h)
         # Orbit tangential
-        t_norm = np.cross(h_norm, r_norm)
+        t_norm = np.array([
+            h_norm[1]*r_norm[2] - h_norm[2]*r_norm[1],
+            h_norm[2]*r_norm[0] - h_norm[0]*r_norm[2],
+            h_norm[0]*r_norm[1] - h_norm[1]*r_norm[0],
+        ])
         return np.vstack((r_norm, t_norm, h_norm))
     
     def _DCM_eci2ecef(
         self
     )->NDArray:
-        DCM = (spice.sxform('J2000', 'ITRF93', self._currentET()))
-        DCM = DCM[:3, :3]
-        return DCM
+        return _DCM_eci2ecef_cached(self._currentET())
     
     # For plotting
     def action_rtn_to_eci(
@@ -216,12 +495,10 @@ class Dynamics():
 
     # Celestial Bodies Positions
     def _r_moon_eci(self)->NDArray:
-        r_moon_eci, _ = spice.spkpos('MOON', self._currentET(), 'J2000', 'NONE', 'Earth')
-        return r_moon_eci*10**3
-    
+        return _spkpos_cached('MOON', self._currentET())
+
     def _r_sun_eci(self)->NDArray:
-        r_sun_eci, _ = spice.spkpos('SUN', self._currentET(), 'J2000', 'NONE', 'Earth')
-        return r_sun_eci*10**3
+        return _spkpos_cached('SUN', self._currentET())
     
     
     def _irregularGrav(
@@ -244,47 +521,52 @@ class Dynamics():
         :rtype: NDArray
         """
         # Earth-fixed position
-        r_bf = np.dot(self._DCM_eci2ecef(), r)
+        E = self._DCM_eci2ecef()
+        r_bf = np.dot(E, r)
 
         # Auxiliary quantities
-        d = np.linalg.norm(r_bf)  # distance
+        d = _norm(r_bf)  # distance
         latgc = np.arcsin(r_bf[2] / d)
         lon = np.arctan2(r_bf[1], r_bf[0])
 
         pnm, dpnm = self._legrende(n_max, m_max, latgc)
+        Cnm = self.cfg.Cnm[:n_max+1, :m_max+1].tolist()
+        Snm = self.cfg.Snm[:n_max+1, :m_max+1].tolist()
+        cos_ml = [float(np.cos(m * lon)) for m in range(m_max+1)]
+        sin_ml = [float(np.sin(m * lon)) for m in range(m_max+1)]
+        GM = self.cfg.GM_Earth
+        R = self.cfg.R_Earth
+
         dUdr = 0
         dUdlatgc = 0
         dUdlon = 0
-        q3 = 0
-        q2 = q3
-        q1 = q2
 
         for n in range(n_max+1):
-            b1 = (-self.cfg.GM_Earth / d ** 2) * (self.cfg.R_Earth / d) ** n * (n + 1)
-            b2 = (self.cfg.GM_Earth / d) * (self.cfg.R_Earth / d) ** n
-            b3 = (self.cfg.GM_Earth / d) * (self.cfg.R_Earth / d) ** n
+            b1 = (-GM / d ** 2) * (R / d) ** n * (n + 1)
+            b2 = (GM / d) * (R / d) ** n
+            q1 = q2 = q3 = 0
             for m in range(m_max+1):
-                q1 += pnm[n][m] * (self.cfg.Cnm[n][m] * np.cos(m * lon) + self.cfg.Snm[n][m] * np.sin(m * lon))
-                q2 += dpnm[n][m] * (self.cfg.Cnm[n][m] * np.cos(m * lon) + self.cfg.Snm[n][m] * np.sin(m * lon))
-                q3 += m * pnm[n][m] * (self.cfg.Snm[n][m] * np.cos(m * lon) - self.cfg.Cnm[n][m] * np.sin(m * lon))
+                cs = Cnm[n][m] * cos_ml[m] + Snm[n][m] * sin_ml[m]
+                q1 += pnm[n][m] * cs
+                q2 += dpnm[n][m] * cs
+                q3 += m * pnm[n][m] * (Snm[n][m] * cos_ml[m] - Cnm[n][m] * sin_ml[m])
             dUdr += q1 * b1
             dUdlatgc += q2 * b2
-            dUdlon += q3 * b3
-            q3 = 0
-            q2 = q3
-            q1 = q2
+            dUdlon += q3 * b2
 
         # Body-fixed acceleration
-        r2xy = r_bf[0] ** 2 + r_bf[1] ** 2
+        x, y, z = r_bf.tolist()
+        r2xy = x ** 2 + y ** 2
+        sqrt_r2xy = math.sqrt(r2xy)
 
-        ax = (1 / d * dUdr - r_bf[2] / (d ** 2 * np.sqrt(r2xy)) * dUdlatgc) * r_bf[0] - (1 / r2xy * dUdlon) * r_bf[1]
-        ay = (1 / d * dUdr - r_bf[2] / (d ** 2 * np.sqrt(r2xy)) * dUdlatgc) * r_bf[1] + (1 / r2xy * dUdlon) * r_bf[0]
-        az = 1 / d * dUdr * r_bf[2] + np.sqrt(r2xy) / (d ** 2) * dUdlatgc
+        ax = (1 / d * dUdr - z / (d ** 2 * sqrt_r2xy) * dUdlatgc) * x - (1 / r2xy * dUdlon) * y
+        ay = (1 / d * dUdr - z / (d ** 2 * sqrt_r2xy) * dUdlatgc) * y + (1 / r2xy * dUdlon) * x
+        az = 1 / d * dUdr * z + sqrt_r2xy / (d ** 2) * dUdlatgc
 
         a_bf = np.array([ax, ay, az])
 
         # Inertial acceleration
-        a = np.dot(self._DCM_eci2ecef().T, a_bf)
+        a = np.dot(E.T, a_bf)
 
         return a
     
@@ -305,43 +587,44 @@ class Dynamics():
         :type latgc: float
 
         :return: Associated Legendre polynomials and their derivatives with
-                respect to geocentric latitude, both with shape
-                (n_max + 1, m_max + 1).
-        :rtype: Tuple[NDArray, NDArray]
+                respect to geocentric latitude, both as nested lists indexed
+                [n][m] with shape (n_max + 1, m_max + 1).
+        :rtype: Tuple[list, list]
         """
-        pnm = np.zeros((n_max + 1, m_max + 1))
-        dpnm = np.zeros((n_max + 1, m_max + 1))
+        pnm = [[0.0] * (m_max + 1) for _ in range(n_max + 1)]
+        dpnm = [[0.0] * (m_max + 1) for _ in range(n_max + 1)]
 
-        pnm[0, 0] = 1
-        dpnm[0, 0] = 0
+        pnm[0][0] = 1.0
+        dpnm[0][0] = 0.0
 
-        fi = latgc
+        cos_fi = float(np.cos(latgc))
+        sin_fi = float(np.sin(latgc))
 
-        pnm[1, 1] = np.sqrt(3) * np.cos(fi)
-        dpnm[1, 1] = -np.sqrt(3) * np.sin(fi)
+        pnm[1][1] = math.sqrt(3) * cos_fi
+        dpnm[1][1] = -math.sqrt(3) * sin_fi
 
         for i in range(2, n_max + 1):
-            pnm[i, i] = np.sqrt((2 * i + 1) / (2 * i)) * np.cos(fi) * pnm[i - 1, i - 1]
-            dpnm[i, i] = np.sqrt((2 * i + 1) / (2 * i)) * (
-                        (np.cos(fi) * dpnm[i - 1, i - 1]) - (np.sin(fi) * pnm[i - 1, i - 1]))
+            pnm[i][i] = math.sqrt((2 * i + 1) / (2 * i)) * cos_fi * pnm[i - 1][i - 1]
+            dpnm[i][i] = math.sqrt((2 * i + 1) / (2 * i)) * (
+                        (cos_fi * dpnm[i - 1][i - 1]) - (sin_fi * pnm[i - 1][i - 1]))
 
         for i in range(1, n_max + 1):
-            pnm[i, i - 1] = np.sqrt(2 * i + 1) * np.sin(fi) * pnm[i - 1, i - 1]
-            dpnm[i, i - 1] = (np.sqrt(2 * i + 1) *
-                              ((np.cos(fi) * pnm[i - 1, i - 1]) + (np.sin(fi) * dpnm[i - 1, i - 1])))
+            pnm[i][i - 1] = math.sqrt(2 * i + 1) * sin_fi * pnm[i - 1][i - 1]
+            dpnm[i][i - 1] = (math.sqrt(2 * i + 1) *
+                              ((cos_fi * pnm[i - 1][i - 1]) + (sin_fi * dpnm[i - 1][i - 1])))
 
         j = 0
         k = 2
 
         while True:
             for i in range(k, n_max + 1):
-                pnm[i, j] = np.sqrt((2 * i + 1) / ((i - j) * (i + j))) * (
-                            (np.sqrt(2 * i - 1) * np.sin(fi) * pnm[i - 1, j]) - (
-                                np.sqrt(((i + j - 1) * (i - j - 1)) / (2 * i - 3)) * pnm[i - 2, j]))
-                dpnm[i, j] = np.sqrt((2 * i + 1) / ((i - j) * (i + j))) * (
-                            (np.sqrt(2 * i - 1) * np.sin(fi) * dpnm[i - 1, j]) + (
-                                np.sqrt(2 * i - 1) * np.cos(fi) * pnm[i - 1, j]) - (
-                                        np.sqrt(((i + j - 1) * (i - j - 1)) / (2 * i - 3)) * dpnm[i - 2, j]))
+                pnm[i][j] = math.sqrt((2 * i + 1) / ((i - j) * (i + j))) * (
+                            (math.sqrt(2 * i - 1) * sin_fi * pnm[i - 1][j]) - (
+                                math.sqrt(((i + j - 1) * (i - j - 1)) / (2 * i - 3)) * pnm[i - 2][j]))
+                dpnm[i][j] = math.sqrt((2 * i + 1) / ((i - j) * (i + j))) * (
+                            (math.sqrt(2 * i - 1) * sin_fi * dpnm[i - 1][j]) + (
+                                math.sqrt(2 * i - 1) * cos_fi * pnm[i - 1][j]) - (
+                                        math.sqrt(((i + j - 1) * (i - j - 1)) / (2 * i - 3)) * dpnm[i - 2][j]))
             j += 1
             k += 1
 
@@ -369,6 +652,14 @@ class Dynamics():
                 
                 self.u_thruster_eci = np.array([0,0,0])
                 self.u_thruster_rtn = np.array([0,0,0])
+
+            elif not self.u.any():
+                a_thruster_eci = np.zeros((3, 1))
+
+                self.u_thruster_eci = np.zeros((3, 1))
+                self.u_thruster_rtn = np.zeros(3)
+
+                return a_thruster_eci
 
             else:
                 a_thruster_rtn = self.u/self.m
@@ -403,24 +694,29 @@ class Dynamics():
     def _a_grav_moon(self) -> NDArray:
         r_moon = self._r_moon_eci()
 
+        d = r_moon - self.r
         return self.cfg.GM_Moon * (
-            (r_moon - self.r) / np.linalg.norm(r_moon - self.r) ** 3
-            - r_moon / np.linalg.norm(r_moon) ** 3
-        )    
-        
+            d / _norm(d) ** 3
+            - r_moon / _norm(r_moon) ** 3
+        )
+
     def _a_grav_sun(self) -> NDArray:
         r_sun = self._r_sun_eci()
 
+        d = r_sun - self.r
         return self.cfg.GM_Sun * (
-            (r_sun - self.r) / np.linalg.norm(r_sun - self.r) ** 3
-            - r_sun / np.linalg.norm(r_sun) ** 3
-        )  
-        
+            d / _norm(d) ** 3
+            - r_sun / _norm(r_sun) ** 3
+        )
+
     def _a_drag(self)->NDArray:
         self.rho = self._pedm()
-        v_rel = self.v - np.cross(np.array([0, 0, self.cfg.omega_Earth]), self.r)
+        w = self.cfg.omega_Earth
+        r = self.r
+        v_rel = self.v - np.array([0 * r[2] - w * r[1], w * r[0] - 0 * r[2], 0 * r[1] - 0 * r[0]])
+        v_rel_norm = _norm(v_rel)
         return - 1 / 2 * ((self.cfg.Ad * self.cfg.Cd) /
-                          self.m) * self.rho * np.linalg.norm(v_rel)**2 * (v_rel / np.linalg.norm(v_rel))
+                          self.m) * self.rho * v_rel_norm**2 * (v_rel / v_rel_norm)
 
     def _pedm(self)->float:
         """
@@ -430,7 +726,7 @@ class Dynamics():
         :rtype: float
         """
         
-        h = np.linalg.norm(self.r) - self.cfg.R_Earth
+        h = _norm(self.r) - self.cfg.R_Earth
         # Convert h to kilometers
         h = h / 1000
         # Determine the appropriate parameters based on the value of h
@@ -563,9 +859,12 @@ class Dynamics():
         s = self.r
         d = r_sun - s
 
-        a = np.arcsin(self.cfg.R_Sun / np.linalg.norm(d))
-        b = np.arcsin(self.cfg.R_Earth / np.linalg.norm(s))
-        c = np.arccos(np.dot(-s, d) / (np.linalg.norm(s) * np.linalg.norm(d)))
+        d_norm = _norm(d)
+        s_norm = _norm(s)
+
+        a = np.arcsin(self.cfg.R_Sun / d_norm)
+        b = np.arcsin(self.cfg.R_Earth / s_norm)
+        c = np.arccos(np.dot(-s, d) / (s_norm * d_norm))
 
         X = (c**2 + a**2 - b**2) / (2 * c)
         Y = np.sqrt(a**2 - X**2)
@@ -594,7 +893,7 @@ class Dynamics():
             * self.cfg.As
             / self.m
             * (s - r_sun)
-            / np.linalg.norm(s - r_sun)**3
+            / _norm(s - r_sun)**3
         )
         
     def _a_grav(
@@ -615,7 +914,7 @@ class Dynamics():
         elif flag == 2:
             return self._irregularGrav(self.r,2,2)
         elif flag == 0:
-            return (-self.cfg.GM_Earth / (np.linalg.norm(self.r) ** 3)) * self.r
+            return (-self.cfg.GM_Earth / (_norm(self.r) ** 3)) * self.r
         
     def _total_acc(self)->NDArray:
         
@@ -737,9 +1036,55 @@ class Dynamics():
     )->NDArray:
         
         u = np.clip(u,-self.cfg.f_max,self.cfg.f_max)
-                
+
         if rk4_flag:
-            return PropagatorModels.rk4(x, u, self.dxdt, dt, t)
+            self.t = t
+            r_moon = self._r_moon_eci() if self.cfg.flag_pert_moon else np.zeros(3)
+            r_sun = self._r_sun_eci() if (self.cfg.flag_pert_sun or self.cfg.flag_pert_srp) else np.zeros(3)
+            if self.cfg.flag_pert_irr_grav:
+                E, Cnm, Snm = self._DCM_eci2ecef(), self.cfg.Cnm, self.cfg.Snm
+            else:
+                E = Cnm = Snm = np.eye(3)
+
+            x_next, x_last_stage = _rk4_jit(
+                np.asarray(x, dtype=np.float64), np.asarray(u, dtype=np.float64), float(dt),
+                self._jit_p, np.asarray(r_moon), np.asarray(r_sun), np.asarray(E), Cnm, Snm
+            )
+
+            self.r = x_last_stage[:3]
+            self.v = x_last_stage[3:6]
+            self.u = u
+            self._a_thruster()
+
+            return x_next
         else:
             return PropagatorModels.rk8mod(x, u, self.dxdt, dt, t)
+
+    def propagate_n(
+        self,
+        x:NDArray,
+        u:NDArray,
+        t:NDArray,
+        dt:float
+    )->NDArray:
+        """
+        RK4 propagation with constant u over the times t in a single JIT call.
+        Same result as calling propagate once per entry of t, but thrust records are not updated.
+
+        :return: (len(t)+1, 7) states, starting with x
+        """
+        u = np.clip(u,-self.cfg.f_max,self.cfg.f_max)
+        et = [self.cfg.eph_time_0 + ti for ti in t]
+
+        r_moon = np.array([_spkpos_cached('MOON', e) for e in et]) if self.cfg.flag_pert_moon else np.zeros((len(et), 3))
+        r_sun = np.array([_spkpos_cached('SUN', e) for e in et]) if (self.cfg.flag_pert_sun or self.cfg.flag_pert_srp) else np.zeros((len(et), 3))
+        if self.cfg.flag_pert_irr_grav:
+            E, Cnm, Snm = np.array([_DCM_eci2ecef_cached(e) for e in et]), self.cfg.Cnm, self.cfg.Snm
+        else:
+            E, Cnm, Snm = np.tile(np.eye(3), (len(et), 1, 1)), np.eye(3), np.eye(3)
+
+        return _rk4_n_jit(
+            np.asarray(x, dtype=np.float64), np.asarray(u, dtype=np.float64), float(dt),
+            self._jit_p, r_moon.reshape(-1, 3), r_sun.reshape(-1, 3), E.reshape(-1, 3, 3), Cnm, Snm
+        )
 
