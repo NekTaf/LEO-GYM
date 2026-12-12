@@ -441,3 +441,171 @@ def assert_no_nan(arr:Any, name:str):
         f"{Path(frame.f_code.co_filename).resolve()}:{frame.f_lineno}: "
         f"{name} contains NaN:\n{arr}"
     )
+
+
+def apply_slew_delay(
+    manplan: list,
+    prev_manplan: list | None,
+    dt: float,
+    slew_time: float = 240.0
+) -> list:
+    """
+    Slew the single fixed thruster during the coast before a burn that changes direction (axis or sign),
+    so the coast lasts at least the slew time (Gaias & D'Amico 2015, Mahfouz et al. 2024).
+    Slew time ~ pi/omega_max + settling, 240 s ~ 180 deg at 0.8 deg/s
+
+    :param manplan: [thrust axis, thrust magnitude, delay [steps], duration [steps]]
+    :param prev_manplan: Previously applied manplan, None if first maneuver
+    :param dt: Simulation step [s]
+    :param slew_time: Slew time [s]
+    :return: Manplan with updated delay
+    """
+    manplan = list(manplan)
+
+    if prev_manplan is None:
+        return manplan
+
+    prev_firing = prev_manplan[1] != 0 and prev_manplan[3] > 0
+    firing = manplan[1] != 0 and manplan[3] > 0
+
+    if not (prev_firing and firing):
+        return manplan
+
+    axis_changed = prev_manplan[0] != manplan[0]
+    sign_changed = np.sign(prev_manplan[1]) != np.sign(manplan[1])
+
+    if axis_changed or sign_changed:
+        manplan[2] = max(manplan[2], slew_time/dt)
+
+    return manplan
+
+
+def apply_min_off_time(
+    manplan: list,
+    prev_manplan: list | None,
+    dt: float,
+    min_off_time: float = 600.0
+) -> list:
+    """
+    Minimum thruster off time between consecutive burns, from the duty cycle, thermal and power limits
+    of electric propulsion (Mahfouz et al. 2024), overlaps with the slew
+
+    :param manplan: [thrust axis, thrust magnitude, delay [steps], duration [steps]]
+    :param prev_manplan: Previously applied manplan, None if first maneuver
+    :param dt: Simulation step [s]
+    :param min_off_time: Minimum off time [s]
+    :return: Manplan with updated delay
+    """
+    manplan = list(manplan)
+
+    if prev_manplan is None:
+        return manplan
+
+    prev_firing = prev_manplan[1] != 0 and prev_manplan[3] > 0
+    firing = manplan[1] != 0 and manplan[3] > 0
+
+    if prev_firing and firing:
+        manplan[2] = max(manplan[2], min_off_time/dt)
+
+    return manplan
+
+
+def apply_firing_noise(
+    manplan: list,
+    dt: float,
+    max_noise: float = 60.0
+) -> list:
+    """
+    Add uniform timing noise to the maneuver start
+
+    :param manplan: [thrust axis, thrust magnitude, delay [steps], duration [steps]]
+    :param dt: Simulation step [s]
+    :param max_noise: Noise bound, sampled from [-max_noise, max_noise] [s]
+    :return: Manplan with updated delay
+    """
+    manplan = list(manplan)
+
+    firing = manplan[1] != 0 and manplan[3] > 0
+
+    if not firing:
+        return manplan
+
+    noise = np.random.uniform(-max_noise, max_noise)/dt
+    manplan[2] = max(0.0, manplan[2] + noise)
+
+    return manplan
+
+
+def in_eclipse(
+    r_sat: np.ndarray,
+    r_sun: np.ndarray,
+    r_earth: float = 6378136.3
+) -> bool:
+    """
+    Cylindrical Earth shadow (Montenbruck & Gill 2000), electric propulsion does not fire in eclipse (power)
+
+    :param r_sat: Satellite ECI position [m]
+    :param r_sun: Sun ECI position [m]
+    :param r_earth: Earth radius [m]
+    :return: True if the satellite is in the Earth shadow
+    """
+    sun_dir = r_sun/np.linalg.norm(r_sun)
+    proj = np.dot(r_sat, sun_dir)
+
+    # Sun side of the Earth
+    if proj > 0:
+        return False
+
+    dist_axis = np.linalg.norm(r_sat - proj*sun_dir)
+    return dist_axis < r_earth
+
+
+def delta_v_lower_bound(
+    roe: np.ndarray,
+    n: float
+) -> float:
+    """
+    Lower bound of the Delta v [m/s] to null the ROE with separate in-plane and out-of-plane burns
+    (Gaias & D'Amico 2015, Chernick & D'Amico 2018), a\delta\lambda is left to the drift:
+        in-plane n/2 max(|a\delta a|, |a\delta e|), out-of-plane n |a\delta i|
+
+    :param roe: ROE [m] (a\delta a, a\delta\lambda, a\delta e_x, a\delta e_y, a\delta i_x, a\delta i_y)
+    :param n: Mean motion [rad/s]
+    :return: Delta v lower bound [m/s]
+    """
+    a_delta_e = np.hypot(roe[2], roe[3])
+    a_delta_i = np.hypot(roe[4], roe[5])
+
+    delta_v_in = 0.5*n*max(abs(roe[0]), a_delta_e)
+    delta_v_out = n*a_delta_i
+
+    return delta_v_in + delta_v_out
+
+
+def sun_orbit_geometry(
+    r_sat: np.ndarray,
+    v_sat: np.ndarray,
+    r_sun: np.ndarray
+) -> tuple:
+    """
+    Sun direction seen from the orbit: in-plane angle phi from the satellite to the sun projection
+    (eclipse centred at phi = pi) and beta angle of the sun above the orbit plane (eclipse shorter for larger |beta|)
+
+    :param r_sat: Satellite ECI position [m]
+    :param v_sat: Satellite ECI velocity [m/s]
+    :param r_sun: Sun ECI position [m]
+    :return: phi [rad], beta [rad]
+    """
+    h = np.cross(r_sat, v_sat)
+    h = h/np.linalg.norm(h)
+    sun_dir = r_sun/np.linalg.norm(r_sun)
+
+    beta = np.arcsin(np.dot(sun_dir, h))
+
+    # Sun projection on the orbit plane, angle from the satellite in the direction of motion
+    sun_plane = sun_dir - np.dot(sun_dir, h)*h
+    sun_plane = sun_plane/np.linalg.norm(sun_plane)
+    r_dir = r_sat/np.linalg.norm(r_sat)
+    phi = np.arctan2(np.dot(np.cross(r_dir, sun_plane), h), np.dot(r_dir, sun_plane))
+
+    return phi, beta
